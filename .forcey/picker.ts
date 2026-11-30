@@ -8,8 +8,9 @@
 
 const SOURCE_ATTRIBUTE = 'data-forcey-id';
 const OVERLAY_ATTRIBUTE = 'data-forcey-overlay';
-// shadcn primitives are shared by the whole app; selecting one means its call site, not button.tsx.
-const SHARED_SOURCE_PREFIX = 'src/components/ui/';
+// Shared by the whole app: shadcn primitives and the kit's wrappers (Reveal, Enter, Photo's frame).
+// Selecting one means its call site or the content inside it, not button.tsx or reveal.tsx.
+const SHARED_SOURCE_PREFIXES = ['src/components/ui/', 'src/components/kit/'];
 // Interactions swallowed in the capture phase while picking, so clicking a link selects it
 // instead of navigating the preview away.
 const BLOCKED_EVENTS = [
@@ -66,6 +67,8 @@ export type PickerSelection = {
   rect: { top: number; left: number; width: number; height: number };
   // How many nodes on the page come from this one JSX location (a .map() renders many).
   instances: number;
+  // Which of those this one is, in document order.
+  index: number;
 };
 
 // Text is editable only where the DOM shows a single run of text; the editor still checks the
@@ -88,7 +91,7 @@ const nearestMapped = (start: EventTarget | null): Element | null => {
   while (node) {
     if (node.hasAttribute(OVERLAY_ATTRIBUTE)) return null;
     const id = node.getAttribute(SOURCE_ATTRIBUTE);
-    if (id && !id.startsWith(SHARED_SOURCE_PREFIX)) return node;
+    if (id && !SHARED_SOURCE_PREFIXES.some((prefix) => id.startsWith(prefix))) return node;
     node = node.parentElement;
   }
   return null;
@@ -125,6 +128,81 @@ export const createPicker = (callbacks: {
     if (!frame) frame = requestAnimationFrame(draw);
   };
 
+  // The picked element keeps an outline after picking ends, so the person can see what the panel
+  // edits. It is found again by id and index, since a hot update may replace the node.
+  let selected: { id: string; index: number } | null = null;
+  let selectedBox: HTMLDivElement | null = null;
+  let selectedFrame = 0;
+  // Content, styles or size changing anywhere (a hot update, a late image) can move the element.
+  let selectedWatchers: { disconnect: () => void }[] = [];
+
+  const drawSelected = () => {
+    selectedFrame = 0;
+    if (!selected || !selectedBox) return;
+    const node = document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(selected.id)}"]`)[
+      selected.index
+    ];
+    if (!node) {
+      selectedBox.style.display = 'none';
+      return;
+    }
+    const rect = node.getBoundingClientRect();
+    selectedBox.style.display = 'block';
+    selectedBox.style.transform = `translate(${rect.left}px, ${rect.top}px)`;
+    selectedBox.style.width = `${rect.width}px`;
+    selectedBox.style.height = `${rect.height}px`;
+  };
+  const scheduleSelected = () => {
+    if (!selectedFrame) selectedFrame = requestAnimationFrame(drawSelected);
+  };
+
+  const showSelected = (id: string, index: number) => {
+    selected = { id, index };
+    if (!selectedBox) {
+      selectedBox = document.createElement('div');
+      selectedBox.setAttribute(OVERLAY_ATTRIBUTE, '');
+      selectedBox.style.cssText =
+        'position:fixed;top:0;left:0;z-index:2147483646;display:none;pointer-events:none;' +
+        'box-sizing:border-box;border:2px solid #2563eb;border-radius:2px;';
+      document.body.appendChild(selectedBox);
+      window.addEventListener('scroll', scheduleSelected, true);
+      window.addEventListener('resize', scheduleSelected);
+      const mutations = new MutationObserver((records) => {
+        if (records.some((r) => !(r.target as Element).hasAttribute?.(OVERLAY_ATTRIBUTE)))
+          scheduleSelected();
+      });
+      mutations.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true
+      });
+      const sizes = new ResizeObserver(scheduleSelected);
+      sizes.observe(document.body);
+      // A stylesheet swapped by a hot update changes layout without a mutation of its own.
+      document.addEventListener('load', scheduleSelected, true);
+      selectedWatchers = [
+        mutations,
+        sizes,
+        { disconnect: () => document.removeEventListener('load', scheduleSelected, true) }
+      ];
+    }
+    scheduleSelected();
+  };
+
+  const clearSelected = () => {
+    selected = null;
+    if (!selectedBox) return;
+    window.removeEventListener('scroll', scheduleSelected, true);
+    window.removeEventListener('resize', scheduleSelected);
+    for (const watcher of selectedWatchers) watcher.disconnect();
+    selectedWatchers = [];
+    if (selectedFrame) cancelAnimationFrame(selectedFrame);
+    selectedFrame = 0;
+    selectedBox.remove();
+    selectedBox = null;
+  };
+
   const onMove = (event: MouseEvent) => {
     const next = nearestMapped(event.target);
     if (next === hovered) return;
@@ -142,6 +220,9 @@ export const createPicker = (callbacks: {
     if (!node || !id || !source) return;
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
+    const instances = [...document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`)];
+    const index = Math.max(instances.indexOf(node), 0);
+    showSelected(id, index);
     callbacks.onSelect({
       source,
       tag: node.tagName.toLowerCase(),
@@ -151,7 +232,8 @@ export const createPicker = (callbacks: {
         TRACKED_STYLES.map((name) => [name, style.getPropertyValue(name)])
       ),
       rect: { top: rect.top, left: rect.left, width: rect.width, height: rect.height },
-      instances: document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`).length
+      instances: instances.length,
+      index
     });
   };
 
@@ -233,7 +315,9 @@ export const createPicker = (callbacks: {
       }
     }
     previewed.clear();
+    // A hot update may have moved or resized the picked element.
+    scheduleSelected();
   };
 
-  return { enable, disable, previewStyle, clearPreview };
+  return { enable, disable, previewStyle, clearPreview, showSelected, clearSelected };
 };

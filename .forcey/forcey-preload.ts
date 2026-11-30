@@ -44,8 +44,13 @@ const isDocument = (req: Connect.IncomingMessage) =>
   req.method === 'GET' &&
   (req.headers['sec-fetch-dest'] === 'document' || req.headers['sec-fetch-dest'] === 'iframe');
 
+// Stylesheets are never preloaded: Vite hot-updates CSS by swapping the first <link> whose href
+// names the file, and a modulepreload placed first in <head> would be swapped instead of the
+// stylesheet, so a class first used after the page loaded would never get its CSS.
 const isScript = (req: Connect.IncomingMessage) =>
-  req.method === 'GET' && req.headers['sec-fetch-dest'] === 'script';
+  req.method === 'GET' &&
+  req.headers['sec-fetch-dest'] === 'script' &&
+  !/\.css$/.test((req.url ?? '').split('?')[0] ?? '');
 
 export function forceyPreload(): Plugin {
   const pages = new Map<string, PageScripts>();

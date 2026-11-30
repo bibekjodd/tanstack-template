@@ -254,6 +254,11 @@ const start = () => {
         picker.previewStyle(id, styles as Record<string, string>);
     }
     if (data.type === 'forcey:preview-clear') picker.clearPreview();
+    if (data.type === 'forcey:selection-show') {
+      const { id, index } = data as { id?: unknown; index?: unknown };
+      if (typeof id === 'string' && typeof index === 'number') picker.showSelected(id, index);
+    }
+    if (data.type === 'forcey:selection-clear') picker.clearSelected();
     if (data.type === 'forcey:reload') window.location.reload();
   });
 
