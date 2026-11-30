@@ -69,6 +69,9 @@ export type PickerSelection = {
   instances: number;
   // Which of those this one is, in document order.
   index: number;
+  // The component call site that rendered this element when it was written inside a component
+  // (`<FeatureCard title="Fast" />` for an <h3> in feature-card.tsx); null in a route's own JSX.
+  owner: { source: PickerSource; name: string } | null;
 };
 
 // Text is editable only where the DOM shows a single run of text; the editor still checks the
@@ -95,6 +98,74 @@ const nearestMapped = (start: EventTarget | null): Element | null => {
     node = node.parentElement;
   }
   return null;
+};
+
+type Fiber = {
+  type: unknown;
+  memoizedProps?: Record<string, unknown> | null;
+  return: Fiber | null;
+  _debugOwner?: Fiber | null;
+};
+
+const fiberOf = (node: Element): Fiber | null => {
+  const key = Object.keys(node).find((name) => name.startsWith('__reactFiber$'));
+  return key ? ((node as unknown as Record<string, Fiber>)[key] ?? null) : null;
+};
+
+const componentName = (type: unknown): string => {
+  if (typeof type === 'function') {
+    const named = type as { displayName?: string; name?: string };
+    return named.displayName || named.name || 'Component';
+  }
+  if (type && typeof type === 'object') {
+    const wrapped = type as { displayName?: string; render?: unknown; type?: unknown };
+    return wrapped.displayName || componentName(wrapped.render ?? wrapped.type);
+  }
+  return 'Component';
+};
+
+// The tagger stamps the call site on a component's props even when the component never passes
+// them to the DOM, so the component that created this element still knows where it was used.
+const ownerOf = (node: Element, id: string): PickerSelection['owner'] => {
+  const fiber = fiberOf(node);
+  let owner = fiber?._debugOwner ?? null;
+  if (!owner) {
+    owner = fiber?.return ?? null;
+    while (owner && typeof owner.type === 'string') owner = owner.return;
+  }
+  const ownerId = owner?.memoizedProps?.[SOURCE_ATTRIBUTE];
+  if (typeof ownerId !== 'string' || ownerId === id) return null;
+  if (SHARED_SOURCE_PREFIXES.some((prefix) => ownerId.startsWith(prefix))) return null;
+  const source = parseSource(ownerId);
+  return source ? { source, name: componentName(owner!.type) } : null;
+};
+
+const MEDIA = 'img,svg,video,canvas,picture,iframe,input,textarea,select,button';
+
+// A layer with nothing of its own to edit, laid over content: a gradient, a grain, a scrim.
+const isDecorative = (node: Element): boolean => {
+  const position = getComputedStyle(node).position;
+  if (position !== 'absolute' && position !== 'fixed') return false;
+  if ((node.textContent ?? '').trim() !== '') return false;
+  return !node.matches(MEDIA) && !node.querySelector(MEDIA);
+};
+
+// Every element the person's code rendered under a point, nearest first, without repeats.
+const mappedStackAt = (x: number, y: number): Element[] => {
+  const found: Element[] = [];
+  for (const hit of document.elementsFromPoint(x, y)) {
+    const node = nearestMapped(hit);
+    if (node && !found.includes(node)) found.push(node);
+  }
+  return found;
+};
+
+// What a click at a point means: the nearest element, unless it is a decorative layer over
+// something real, which is what the person meant.
+const pickAt = (x: number, y: number, target: EventTarget | null): Element | null => {
+  const direct = nearestMapped(target);
+  if (!direct || !isDecorative(direct)) return direct;
+  return mappedStackAt(x, y).find((node) => !isDecorative(node)) ?? direct;
 };
 
 export const createPicker = (callbacks: {
@@ -204,24 +275,23 @@ export const createPicker = (callbacks: {
   };
 
   const onMove = (event: MouseEvent) => {
-    const next = nearestMapped(event.target);
+    const next = pickAt(event.clientX, event.clientY, event.target);
     if (next === hovered) return;
     hovered = next;
     schedule();
   };
 
-  const onBlocked = (event: Event) => {
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (event.type !== 'click') return;
-    const node = nearestMapped(event.target);
-    const id = node?.getAttribute(SOURCE_ATTRIBUTE);
+  let selectedNode: Element | null = null;
+
+  const select = (node: Element) => {
+    const id = node.getAttribute(SOURCE_ATTRIBUTE);
     const source = id ? parseSource(id) : null;
-    if (!node || !id || !source) return;
+    if (!id || !source) return;
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
     const instances = [...document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`)];
     const index = Math.max(instances.indexOf(node), 0);
+    selectedNode = node;
     showSelected(id, index);
     callbacks.onSelect({
       source,
@@ -233,8 +303,41 @@ export const createPicker = (callbacks: {
       ),
       rect: { top: rect.top, left: rect.left, width: rect.width, height: rect.height },
       instances: instances.length,
-      index
+      index,
+      owner: ownerOf(node, id)
     });
+  };
+
+  const onBlocked = (event: Event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.type !== 'click') return;
+    const click = event as MouseEvent;
+    // Alt-click goes one layer deeper under the pointer each time: what sits under a card, a
+    // section under its background.
+    if (click.altKey) {
+      const stack = mappedStackAt(click.clientX, click.clientY);
+      const at = selectedNode ? stack.indexOf(selectedNode) : -1;
+      const next = stack[at + 1] ?? stack[0];
+      if (next) select(next);
+      return;
+    }
+    const node = pickAt(click.clientX, click.clientY, event.target);
+    if (node) select(node);
+  };
+
+  // The nearest element of the person's own code around the picked one.
+  const selectParent = () => {
+    // After a reload or a hot update the node is found again from what the editor still shows.
+    const node = selectedNode?.isConnected
+      ? selectedNode
+      : selected
+        ? document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(selected.id)}"]`)[
+            selected.index
+          ]
+        : null;
+    const parent = node ? nearestMapped(node.parentElement) : null;
+    if (parent) select(parent);
   };
 
   const onKey = (event: KeyboardEvent) => {
@@ -293,10 +396,12 @@ export const createPicker = (callbacks: {
   // Inline styles are removed again when HMR delivers the real classes (or the edit fails).
   const previewed = new Map<HTMLElement, Map<string, string>>();
 
-  const previewStyle = (id: string, styles: Record<string, string>) => {
-    for (const node of document.querySelectorAll<HTMLElement>(
-      `[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`
-    )) {
+  // With an index only that instance is styled: an edit to one component instance.
+  const previewStyle = (id: string, styles: Record<string, string>, index?: number) => {
+    const nodes = [
+      ...document.querySelectorAll<HTMLElement>(`[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`)
+    ];
+    for (const node of index === undefined ? nodes : nodes.slice(index, index + 1)) {
       const originals = previewed.get(node) ?? new Map<string, string>();
       for (const [property, value] of Object.entries(styles)) {
         if (!originals.has(property))
@@ -319,5 +424,16 @@ export const createPicker = (callbacks: {
     scheduleSelected();
   };
 
-  return { enable, disable, previewStyle, clearPreview, showSelected, clearSelected };
+  return {
+    enable,
+    disable,
+    previewStyle,
+    clearPreview,
+    showSelected,
+    clearSelected: () => {
+      selectedNode = null;
+      clearSelected();
+    },
+    selectParent
+  };
 };

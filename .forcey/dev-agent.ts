@@ -249,9 +249,13 @@ const start = () => {
     if (data.type === 'forcey:picker-enable') picker.enable();
     if (data.type === 'forcey:picker-disable') picker.disable();
     if (data.type === 'forcey:preview-style') {
-      const { id, styles } = data as { id?: unknown; styles?: unknown };
+      const { id, styles, index } = data as { id?: unknown; styles?: unknown; index?: unknown };
       if (typeof id === 'string' && styles && typeof styles === 'object')
-        picker.previewStyle(id, styles as Record<string, string>);
+        picker.previewStyle(
+          id,
+          styles as Record<string, string>,
+          typeof index === 'number' ? index : undefined
+        );
     }
     if (data.type === 'forcey:preview-clear') picker.clearPreview();
     if (data.type === 'forcey:selection-show') {
@@ -259,6 +263,7 @@ const start = () => {
       if (typeof id === 'string' && typeof index === 'number') picker.showSelected(id, index);
     }
     if (data.type === 'forcey:selection-clear') picker.clearSelected();
+    if (data.type === 'forcey:select-parent') picker.selectParent();
     if (data.type === 'forcey:reload') window.location.reload();
   });
 
