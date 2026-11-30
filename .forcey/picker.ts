@@ -72,7 +72,11 @@ export type PickerSelection = {
   // The component call site that rendered this element when it was written inside a component
   // (`<FeatureCard title="Fast" />` for an <h3> in feature-card.tsx); null in a route's own JSX.
   owner: { source: PickerSource; name: string } | null;
+  // src, alt and href as rendered (not resolved to absolute URLs), for the editor's fields.
+  attributes: Record<string, string>;
 };
+
+const EDITABLE_ATTRIBUTES = ['src', 'alt', 'href'];
 
 // Text is editable only where the DOM shows a single run of text; the editor still checks the
 // source, since `{title}` renders as text too.
@@ -171,6 +175,8 @@ const pickAt = (x: number, y: number, target: EventTarget | null): Element | nul
 export const createPicker = (callbacks: {
   onSelect: (selection: PickerSelection) => void;
   onCancel: () => void;
+  // Text typed into the picked element in place, to be written to the source by the editor.
+  onTextCommit: (edit: { text: string; original: string }) => void;
 }) => {
   let overlay: HTMLDivElement | null = null;
   let label: HTMLSpanElement | null = null;
@@ -291,7 +297,9 @@ export const createPicker = (callbacks: {
     const style = getComputedStyle(node);
     const instances = [...document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`)];
     const index = Math.max(instances.indexOf(node), 0);
+    finishEditing(true);
     selectedNode = node;
+    listenToSelected(true);
     showSelected(id, index);
     callbacks.onSelect({
       source,
@@ -304,8 +312,104 @@ export const createPicker = (callbacks: {
       rect: { top: rect.top, left: rect.left, width: rect.width, height: rect.height },
       instances: instances.length,
       index,
-      owner: ownerOf(node, id)
+      owner: ownerOf(node, id),
+      attributes: Object.fromEntries(
+        EDITABLE_ATTRIBUTES.flatMap((name) => {
+          const value = node.getAttribute(name);
+          return value === null ? [] : [[name, value]];
+        })
+      )
     });
+  };
+
+  // Editing the picked element's text in place, started by a double-click on it.
+  let editing: { node: HTMLElement; original: string; stop: () => void } | null = null;
+
+  const finishEditing = (commit: boolean) => {
+    if (!editing) return;
+    const { node, original, stop } = editing;
+    editing = null;
+    stop();
+    node.removeAttribute('contenteditable');
+    const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!commit || text === '' || text === original.replace(/\s+/g, ' ').trim()) {
+      node.textContent = original;
+      return;
+    }
+    callbacks.onTextCommit({ text, original });
+  };
+
+  const startEditing = (node: HTMLElement) => {
+    const original = node.textContent ?? '';
+    node.setAttribute('contenteditable', 'plaintext-only');
+    const onKeyDown = (event: KeyboardEvent) => {
+      // The app's own shortcuts never see keys typed into the text.
+      event.stopPropagation();
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        finishEditing(true);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        finishEditing(false);
+      }
+    };
+    const onBlur = () => finishEditing(true);
+    node.addEventListener('keydown', onKeyDown);
+    node.addEventListener('blur', onBlur);
+    editing = {
+      node,
+      original,
+      stop: () => {
+        node.removeEventListener('keydown', onKeyDown);
+        node.removeEventListener('blur', onBlur);
+      }
+    };
+    node.focus();
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const current = getSelection();
+    current?.removeAllRanges();
+    current?.addRange(range);
+  };
+
+  // The editor could not write the text: show what the source still says.
+  const revertText = (original: string) => {
+    const node = selectedNode;
+    if (node?.isConnected && ownText(node) !== null) node.textContent = original;
+  };
+
+  // While something is picked it is what the person is editing: clicks on it never reach the
+  // app, so a double-click to edit a link's text cannot follow the link, picking on or off.
+  const onSelectedPointer = (event: Event) => {
+    if (overlay || !selectedNode) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (!target || !selectedNode.contains(target)) return;
+    if (editing) {
+      // Clicking inside the text places the caret; it never follows the link it is in.
+      if (event.type === 'click') event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+
+  const onSelectedDoubleClick = (event: MouseEvent) => {
+    const node = selectedNode;
+    const target = event.target instanceof Node ? event.target : null;
+    if (!node || !target || !node.contains(target) || editing) return;
+    if (!(node instanceof HTMLElement) || ownText(node) === null) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    startEditing(node);
+  };
+
+  let listeningToSelected = false;
+  const listenToSelected = (on: boolean) => {
+    if (on === listeningToSelected) return;
+    listeningToSelected = on;
+    const method = on ? 'addEventListener' : 'removeEventListener';
+    for (const type of BLOCKED_EVENTS) document[method](type, onSelectedPointer, true);
+    document[method]('dblclick', onSelectedDoubleClick as EventListener, true);
   };
 
   const onBlocked = (event: Event) => {
@@ -431,9 +535,12 @@ export const createPicker = (callbacks: {
     clearPreview,
     showSelected,
     clearSelected: () => {
+      finishEditing(true);
       selectedNode = null;
+      listenToSelected(false);
       clearSelected();
     },
-    selectParent
+    selectParent,
+    revertText
   };
 };

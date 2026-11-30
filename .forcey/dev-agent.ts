@@ -238,7 +238,8 @@ const start = () => {
     onCancel: () => {
       picker.disable();
       toEditor('forcey:picker-cancel', {});
-    }
+    },
+    onTextCommit: (edit) => toEditor('forcey:text-commit', edit)
   });
 
   window.addEventListener('message', (event) => {
@@ -264,6 +265,10 @@ const start = () => {
     }
     if (data.type === 'forcey:selection-clear') picker.clearSelected();
     if (data.type === 'forcey:select-parent') picker.selectParent();
+    if (data.type === 'forcey:text-revert') {
+      const { original } = data as { original?: unknown };
+      if (typeof original === 'string') picker.revertText(original);
+    }
     if (data.type === 'forcey:reload') window.location.reload();
   });
 
