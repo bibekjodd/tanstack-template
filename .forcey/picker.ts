@@ -322,25 +322,40 @@ export const createPicker = (callbacks: {
     });
   };
 
-  // Editing the picked element's text in place, started by a double-click on it.
-  let editing: { node: HTMLElement; original: string; stop: () => void } | null = null;
+  // Editing the picked element's text in place, started by a double-click on it. Only an element
+  // holding one text node: that node is React's, and it is always put back in place (with the
+  // typed or the original text), so React's later updates still reach what is on screen.
+  type InPlace = { node: HTMLElement; text: Text; original: string };
+  let editing: (InPlace & { stop: () => void }) | null = null;
+  // The last edit sent to the editor, which may still refuse it.
+  let committed: InPlace | null = null;
+
+  const singleTextNode = (node: Element): Text | null =>
+    node.childNodes.length === 1 && node.firstChild instanceof Text ? node.firstChild : null;
+
+  const putText = ({ node, text }: InPlace, value: string) => {
+    text.data = value;
+    if (node.firstChild !== text || node.childNodes.length !== 1) node.replaceChildren(text);
+  };
 
   const finishEditing = (commit: boolean) => {
     if (!editing) return;
-    const { node, original, stop } = editing;
+    const { stop, ...edit } = editing;
     editing = null;
     stop();
-    node.removeAttribute('contenteditable');
-    const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
-    if (!commit || text === '' || text === original.replace(/\s+/g, ' ').trim()) {
-      node.textContent = original;
+    edit.node.removeAttribute('contenteditable');
+    const typed = (edit.node.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!commit || typed === '' || typed === edit.original.replace(/\s+/g, ' ').trim()) {
+      putText(edit, edit.original);
       return;
     }
-    callbacks.onTextCommit({ text, original });
+    putText(edit, typed);
+    committed = edit;
+    callbacks.onTextCommit({ text: typed, original: edit.original });
   };
 
-  const startEditing = (node: HTMLElement) => {
-    const original = node.textContent ?? '';
+  const startEditing = (node: HTMLElement, text: Text) => {
+    const original = text.data;
     node.setAttribute('contenteditable', 'plaintext-only');
     const onKeyDown = (event: KeyboardEvent) => {
       // The app's own shortcuts never see keys typed into the text.
@@ -358,6 +373,7 @@ export const createPicker = (callbacks: {
     node.addEventListener('blur', onBlur);
     editing = {
       node,
+      text,
       original,
       stop: () => {
         node.removeEventListener('keydown', onKeyDown);
@@ -372,10 +388,12 @@ export const createPicker = (callbacks: {
     current?.addRange(range);
   };
 
-  // The editor could not write the text: show what the source still says.
+  // The editor could not write the text: the element that was edited shows the source's text again,
+  // whatever is picked now.
   const revertText = (original: string) => {
-    const node = selectedNode;
-    if (node?.isConnected && ownText(node) !== null) node.textContent = original;
+    if (!committed || committed.original !== original || !committed.node.isConnected) return;
+    putText(committed, original);
+    committed = null;
   };
 
   // While something is picked it is what the person is editing: clicks on it never reach the
@@ -397,10 +415,11 @@ export const createPicker = (callbacks: {
     const node = selectedNode;
     const target = event.target instanceof Node ? event.target : null;
     if (!node || !target || !node.contains(target) || editing) return;
-    if (!(node instanceof HTMLElement) || ownText(node) === null) return;
+    const text = node instanceof HTMLElement ? singleTextNode(node) : null;
+    if (!(node instanceof HTMLElement) || !text) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    startEditing(node);
+    startEditing(node, text);
   };
 
   let listeningToSelected = false;
@@ -533,9 +552,18 @@ export const createPicker = (callbacks: {
     disable,
     previewStyle,
     clearPreview,
-    showSelected,
+    // The editor's selection, shown again after a reload or an undo: picked as fully as a click.
+    showSelected: (id: string, index: number) => {
+      const node = document.querySelectorAll(`[${SOURCE_ATTRIBUTE}="${CSS.escape(id)}"]`)[index];
+      if (node !== selectedNode) finishEditing(false);
+      selectedNode = node ?? null;
+      listenToSelected(!!node);
+      showSelected(id, index);
+    },
+    // A selection closed while its text is being typed (a run started, the file changed) keeps
+    // what the source says, not what was typed.
     clearSelected: () => {
-      finishEditing(true);
+      finishEditing(false);
       selectedNode = null;
       listenToSelected(false);
       clearSelected();
