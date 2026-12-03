@@ -3,6 +3,17 @@
 // description and a picture, not just the home page.
 //
 //   head: () => seo({ title: 'Pricing', description: 'Simple plans for every team.' })
+import { createIsomorphicFn } from '@tanstack/react-start';
+import { getRequestUrl } from '@tanstack/react-start/server';
+
+// The address the page is served from. Crawlers and share cards ignore a relative canonical
+// link or picture, so both are made absolute on whichever domain serves the site.
+const origin = createIsomorphicFn()
+  .server(() => getRequestUrl().origin)
+  .client(() => window.location.origin);
+
+const absolute = (pathOrUrl: string) => new URL(pathOrUrl, origin()).href;
+
 export const SITE = {
   name: 'My site',
   titleSuffix: ' — My site',
@@ -26,7 +37,8 @@ type SeoInput = {
 export const seo = ({ title, description, image, path, noindex }: SeoInput = {}) => {
   const fullTitle = title ? `${title}${SITE.titleSuffix}` : SITE.name;
   const text = description ?? SITE.description;
-  const picture = image ?? SITE.image;
+  const picture = absolute(image ?? SITE.image);
+  const url = path ? absolute(path) : null;
   return {
     meta: [
       { title: fullTitle },
@@ -36,12 +48,13 @@ export const seo = ({ title, description, image, path, noindex }: SeoInput = {})
       { property: 'og:title', content: fullTitle },
       { property: 'og:description', content: text },
       { property: 'og:image', content: picture },
+      ...(url ? [{ property: 'og:url', content: url }] : []),
       { name: 'twitter:card', content: 'summary_large_image' },
       { name: 'twitter:title', content: fullTitle },
       { name: 'twitter:description', content: text },
       { name: 'twitter:image', content: picture },
       ...(noindex ? [{ name: 'robots', content: 'noindex' }] : [])
     ],
-    links: path ? [{ rel: 'canonical', href: path }] : []
+    links: url ? [{ rel: 'canonical', href: url }] : []
   };
 };
