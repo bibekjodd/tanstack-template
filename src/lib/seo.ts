@@ -12,7 +12,7 @@ const origin = createIsomorphicFn()
   .server(() => getRequestUrl().origin)
   .client(() => window.location.origin);
 
-const absolute = (pathOrUrl: string) => new URL(pathOrUrl, origin()).href;
+export const absolute = (pathOrUrl: string) => new URL(pathOrUrl, origin()).href;
 
 export const SITE = {
   name: 'My site',
@@ -20,6 +20,8 @@ export const SITE = {
   description: 'A website built with TanStack Start.',
   // Absolute path of the default share picture (1200x630) in public/.
   image: '/og.png',
+  // Paths kept out of search: robots.txt disallows them and the sitemap leaves them out ("/account").
+  hidden: [] as string[],
   // The browser's address-bar colour, light and dark. The one place a literal colour is allowed:
   // a <meta> cannot read a CSS variable.
   themeColor: { light: '#faf7f2', dark: '#1b1814' }
