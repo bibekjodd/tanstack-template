@@ -1,39 +1,36 @@
-// Dev-only: lists every script a page asked for on its last load as <link rel="modulepreload">
-// at the top of the next load's HTML (plans/07 in the platform monorepo).
+// Dev-only: lists every script a page will ask for as <link rel="modulepreload"> at the top of its
+// HTML (the platform monorepo, plans/platform.md).
 //
 // In dev, Vite serves each module as its own file and the browser only finds a module's imports
-// after it has that module, so a page loads in waves, one round trip per level of imports. The
-// sandbox preview reaches the browser through a tunnel that speaks HTTP/1.1 with a round trip of
-// 50-300 ms, so a page with ~150 modules (TanStack Router alone serves ~100 unbundled) took 5-9 s
-// to become interactive on every reload. Listing them up front lets the browser fetch them all at
-// once (measured 2026-10-28 on one sandbox: warm reloads 4.2-4.8 s -> 1.9-2.3 s; the first reload
-// after an edit is unchanged, about 6.5 s). A module preloaded but no longer imported costs one
-// wasted fetch.
+// after it has that module, so a page loads in waves, one round trip per level of imports: about
+// ten waves for ~150 modules, 10 s through the sandbox's preview address. The server can follow the
+// same imports itself without the round trips, so it does that before the page is asked for (as
+// soon as the first render, the platform's own readiness request, is answered) and the browser
+// fetches everything at once, on the first load as on every later one.
 //
 // Platform code, like the rest of .forcey/: never synced into a project, exported or deployed, and
 // inert in production builds (`apply: 'serve'`).
-import { existsSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
-import { join } from 'node:path';
-import type { Connect, Plugin, ViteDevServer } from 'vite';
+import {
+  parseAst,
+  type Connect,
+  type DevEnvironment,
+  type EnvironmentModuleNode,
+  type Plugin,
+  type TransformResult,
+  type ViteDevServer
+} from 'vite';
 
 const MAX_LINKS = 300;
-const MAX_PAGES = 50;
-// Scripts requested this long after a page's document are counted as that page's.
-const RECORD_WINDOW_MS = 30_000;
+// How long a page may wait for its list. The work goes on past it: the browser asks for the same
+// modules, and Vite compiles each once.
+const LIST_WAIT_MS = 1_500;
+const CLIENT_ENTRY = '/@id/virtual:tanstack-start-dev-client-entry';
+const ENTRIES = ['/@vite/client', '/@react-refresh', CLIENT_ENTRY];
 
-type PageScripts = Map<string, string>;
-
-// One entry per module: the same file under a newer ?t= (HMR) or ?v= (dependency hash) replaces
-// the older URL instead of adding a second preload.
-const moduleKey = (url: string): string => {
-  const [path, query = ''] = url.split('?');
-  const kept = query
-    .split('&')
-    .filter((part) => part && !part.startsWith('t=') && !part.startsWith('v='))
-    .join('&');
-  return kept ? `${path}?${kept}` : path!;
-};
+// What Vite's own middleware does to an address before it compiles the module.
+const moduleOf = (url: string) =>
+  url.startsWith('/@id/') ? url.slice('/@id/'.length).replace('__x00__', '\0') : url;
 
 const pathOf = (url: string): string => url.split('?')[0] || '/';
 
@@ -44,68 +41,122 @@ const isDocument = (req: Connect.IncomingMessage) =>
   req.method === 'GET' &&
   (req.headers['sec-fetch-dest'] === 'document' || req.headers['sec-fetch-dest'] === 'iframe');
 
+// The platform asks for a page this way before it hands out the address: no browser, no header.
+const isReadinessCheck = (req: Connect.IncomingMessage) =>
+  req.method === 'GET' && !req.headers['sec-fetch-dest'] && req.url === '/';
+
 // Stylesheets are never preloaded: Vite hot-updates CSS by swapping the first <link> whose href
 // names the file, and a modulepreload placed first in <head> would be swapped instead of the
 // stylesheet, so a class first used after the page loaded would never get its CSS.
-const isScript = (req: Connect.IncomingMessage) =>
-  req.method === 'GET' &&
-  req.headers['sec-fetch-dest'] === 'script' &&
-  !/\.css$/.test((req.url ?? '').split('?')[0] ?? '');
+const isStylesheet = (url: string) => /\.(css|scss|sass|less|styl)$/.test(pathOf(url));
+
+const segmentsOf = (path: string) => path.split('/').filter(Boolean);
+
+// Whether a route's component is on this page: the page's own route, or a layout around it.
+const isRouteOnPage = (routeId: string, page: string): boolean => {
+  const route = segmentsOf(routeId).filter(
+    (part) => !part.startsWith('_') && !/^\(.*\)$/.test(part)
+  );
+  const parts = segmentsOf(page);
+  if (route.length > parts.length || (routeId.endsWith('/') && route.length !== parts.length))
+    return false;
+  return route.every((part, i) => part.startsWith('$') || part.replace(/_$/, '') === parts[i]);
+};
+
+type Imports = { always: string[]; routeId: string | null; route: string[] };
+
+const NO_IMPORTS: Imports = { always: [], routeId: null, route: [] };
+
+const literalImports = (code: string, pattern: RegExp) =>
+  [...code.matchAll(pattern)].map((match) => match[1]!);
+
+// What a module makes the browser fetch, as the URLs Vite wrote into it. An `import()` counts only
+// where the page always runs it: the client entry's, and a route's component on that route's page.
+const readImports = (url: string, code: string): Imports => {
+  const at = (specifier: string) => {
+    const resolved = new URL(specifier, `http://localhost${url}`);
+    return resolved.origin === 'http://localhost' ? resolved.pathname + resolved.search : null;
+  };
+  const urls = (specifiers: string[]) => specifiers.map(at).filter((u): u is string => u !== null);
+  const statics = parseAst(code).body.flatMap((node) =>
+    (node.type === 'ImportDeclaration' ||
+      node.type === 'ExportNamedDeclaration' ||
+      node.type === 'ExportAllDeclaration') &&
+    node.source
+      ? [String(node.source.value)]
+      : []
+  );
+  const entry = url === CLIENT_ENTRY ? literalImports(code, /\bimport\(\s*["']([^"']+)["']/g) : [];
+  return {
+    always: urls([...statics, ...entry]),
+    routeId: /\bcreateFileRoute\(\s*["'`]([^"'`]+)/.exec(code)?.[1] ?? null,
+    route: urls(literalImports(code, /\bimport\(\s*["']([^"']+\?tsr-split=[^"']+)["']/g))
+  };
+};
 
 export function forceyPreload(): Plugin {
-  const pages = new Map<string, PageScripts>();
-  let current: { page: string; at: number } | null = null;
+  const read = new WeakMap<TransformResult, Imports>();
+  const compiledOnce = new WeakSet<EnvironmentModuleNode>();
 
-  // Kept only once it was served: a script that failed is dropped instead, so a stale URL is
-  // preloaded at most once. A dependency chunk from before Vite's last re-optimization has its
-  // own hashed name (react-BwMsB7H7.js), so a newer one never replaces it; the dev server answers
-  // it 504 "Outdated Optimize Dep" and it would otherwise be asked for on every load.
-  const record = (url: string, status: number, page: { page: string; at: number } | null) => {
-    if (!page || Date.now() - page.at > RECORD_WINDOW_MS) return;
-    let scripts = pages.get(page.page);
-    if (status >= 400) {
-      scripts?.delete(moduleKey(url));
-      return;
+  // Reading a module Vite already compiled is a lookup, so every load gets the list as the files
+  // are now. Compiling a new one can find a package Vite has not bundled yet, and it then reloads
+  // every open page: a tab on its way here would reload the page it is leaving instead of arriving.
+  // So with a page open, a module nobody asked for yet is listed but not looked into.
+  const importsOf = async (
+    url: string,
+    client: DevEnvironment,
+    pageOpen: boolean
+  ): Promise<Imports | null> => {
+    try {
+      const id = moduleOf(url);
+      const before = await client.moduleGraph.getModuleByUrl(id);
+      const mayCompile = !pageOpen || (before !== undefined && compiledOnce.has(before));
+      const result =
+        before?.transformResult ?? (mayCompile ? await client.transformRequest(id) : undefined);
+      if (result === undefined) return NO_IMPORTS;
+      if (result === null) return null;
+      const node = before ?? (await client.moduleGraph.getModuleByUrl(id));
+      if (node) compiledOnce.add(node);
+      let imports = read.get(result);
+      if (!imports) {
+        imports = readImports(url, result.code);
+        read.set(result, imports);
+      }
+      return imports;
+    } catch {
+      // A module that does not compile is left for the browser to ask for, and to report.
+      return null;
     }
-    if (!scripts) {
-      scripts = new Map();
-      pages.set(page.page, scripts);
-      if (pages.size > MAX_PAGES) pages.delete(pages.keys().next().value!);
-    }
-    if (scripts.size < MAX_LINKS || scripts.has(moduleKey(url))) scripts.set(moduleKey(url), url);
   };
 
-  // The URL the page will ask for now: an edit since the last load gives a file (and so its
-  // importers' imports of it) a newer ?t=, which Vite takes from the module graph.
-  const currentUrl = (url: string, server: ViteDevServer): string => {
-    if (url.includes('/node_modules/')) return url;
-    const [path, query = ''] = url.split('?');
-    const rest = query.split('&').filter((part) => part && !part.startsWith('t='));
-    const key = rest.length > 0 ? `${path}?${rest.join('&')}` : path!;
-    const stamp = server.environments.client.moduleGraph.urlToModuleMap.get(key)?.lastHMRTimestamp;
-    if (!stamp) return key;
-    return `${path}?${[`t=${stamp}`, ...rest].join('&')}`;
+  const scriptsOf = async (page: string, server: ViteDevServer): Promise<string[]> => {
+    const client = server.environments.client;
+    const pageOpen = server.ws.clients.size > 0;
+    const scripts = new Set<string>();
+    const visit = async (url: string): Promise<void> => {
+      if (scripts.has(url) || isStylesheet(url)) return;
+      scripts.add(url);
+      const imports = await importsOf(url, client, pageOpen);
+      if (!imports) {
+        scripts.delete(url);
+        return;
+      }
+      const onPage = imports.routeId === null || isRouteOnPage(imports.routeId, page);
+      await Promise.all([...imports.always, ...(onPage ? imports.route : [])].map(visit));
+    };
+    await Promise.all(ENTRIES.map(visit));
+    return [...scripts].slice(0, MAX_LINKS);
   };
 
-  // A source file renamed or deleted since the last load, or a dependency chunk from before the
-  // last re-optimization (its ?v= is an older browser hash), would only fail: left out, and
-  // forgotten.
-  const stillServed = (url: string, server: ViteDevServer): boolean => {
-    if (url.includes('/node_modules/.vite/deps/')) {
-      const hash = server.environments.client.depsOptimizer?.metadata.browserHash;
-      const version = /[?&]v=([^&]+)/.exec(url)?.[1];
-      return !hash || !version || version === hash;
-    }
-    if (url.startsWith('/src/')) return existsSync(join(server.config.root, pathOf(url)));
-    return true;
-  };
-
-  const linksFor = (page: string, server: ViteDevServer): string => {
-    const scripts = pages.get(page);
-    if (!scripts || scripts.size === 0) return '';
-    for (const [key, url] of scripts) if (!stillServed(url, server)) scripts.delete(key);
-    return [...scripts.values()]
-      .map((url) => `<link rel="modulepreload" href="${escapeAttribute(currentUrl(url, server))}">`)
+  const linksFor = async (page: string, server: ViteDevServer): Promise<string> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<string[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), LIST_WAIT_MS);
+    });
+    const scripts = await Promise.race([scriptsOf(page, server), late]);
+    clearTimeout(timer);
+    return scripts
+      .map((url) => `<link rel="modulepreload" href="${escapeAttribute(url)}">`)
       .join('');
   };
 
@@ -199,16 +250,17 @@ export function forceyPreload(): Plugin {
 
     configureServer(server) {
       const handle: Connect.NextHandleFunction = (req, res, next) => {
-        const url = req.url ?? '/';
-        if (isScript(req)) {
-          const page = current;
-          res.on('finish', () => record(url, res.statusCode, page));
-        } else if (isDocument(req)) {
-          const page = pathOf(url);
-          current = { page, at: Date.now() };
-          const links = linksFor(page, server);
-          if (links) injectInto(res as ServerResponse, links);
+        if (isDocument(req)) {
+          linksFor(pathOf(req.url ?? '/'), server)
+            .then((links) => {
+              if (links) injectInto(res as ServerResponse, links);
+            })
+            .catch(() => {})
+            .finally(() => next());
+          return;
         }
+        if (isReadinessCheck(req))
+          res.on('finish', () => void scriptsOf('/', server).catch(() => {}));
         next();
       };
       // First in the stack: the document is answered by the SSR middleware, which ends the
